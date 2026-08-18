@@ -57,7 +57,12 @@ class ReverseShellSession:
         ).start()
 
     def _accept_loop(self) -> None:
-        """接受目标的反向连接；每个会话只接受一个连接，多余的丢弃。"""
+        """接受目标的反向连接。
+
+        监听端口在整个会话生命周期内保持开放，因此目标断开后可以重新连接到
+        同一个端口。新连接到来时直接取代旧连接（“最新连接优先”），这样即使
+        TCP 处于半开状态、旧的 recv 尚未感知到断开，重连也能立刻生效。
+        """
         while not self._closed:
             try:
                 conn, addr = self._listener.accept()
@@ -66,39 +71,59 @@ class ReverseShellSession:
             except OSError:
                 break
             with self._lock:
-                if self.connected:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-                    continue
+                old = self._conn
                 self._conn = conn
                 self.connected = True
                 self.client_ip = addr[0]
                 self.connected_at = time.time()
-            threading.Thread(
-                target=self._read_loop, name=f"reader-{self.id}", daemon=True
-            ).start()
-            break
-        # 无论成功与否，关闭监听端口
+            with self._buffer_lock:
+                self._buffer.clear()  # 新连接用全新的输出缓冲
+            self._data_event.clear()
+            if old is not None:
+                try:
+                    old.close()
+                except OSError:
+                    pass
+            self._start_reader(conn)
+        # 会话关闭后关闭监听端口
         try:
             self._listener.close()
         except OSError:
             pass
 
-    def _read_loop(self) -> None:
-        """持续读取目标回传的数据并放入缓冲区。"""
-        while self.connected and not self._closed:
-            try:
-                data = self._conn.recv(4096)
-            except OSError:
-                data = b""
-            if not data:
-                break
-            with self._buffer_lock:
-                self._buffer += data
-            self._data_event.set()
-        self._mark_disconnected()
+    def _start_reader(self, conn: socket.socket) -> None:
+        """为一条连接启动读取线程。
+
+        每个 reader 线程绑定到它自己的 `conn`；一旦该连接被新连接取代或会话
+        关闭，线程会自行结束，不会误操作新连接。
+        """
+
+        def reader() -> None:
+            conn.settimeout(1.0)  # 定期醒来检查会话状态，避免永久阻塞
+            while True:
+                with self._lock:
+                    if self._closed or conn is not self._conn or not self.connected:
+                        break
+                try:
+                    data = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                with self._buffer_lock:
+                    # 防止连接被替换后，旧连接的残留数据混入新缓冲
+                    if conn is self._conn:
+                        self._buffer += data
+                        self._data_event.set()
+            # 只有当自己仍是当前连接时，才标记会话断开
+            with self._lock:
+                is_current = conn is self._conn and self.connected and not self._closed
+            if is_current:
+                self._mark_disconnected()
+
+        threading.Thread(target=reader, name=f"reader-{self.id}", daemon=True).start()
 
     def _mark_disconnected(self) -> None:
         with self._lock:
