@@ -97,6 +97,30 @@ cp .env.example .env
 | `SHELLPOOP_PORT_MIN` / `MAX` | `20000` / `21000` | 反弹 shell 端口池范围 |
 | `SHELLPOOP_ADVERTISE_HOST` | 自动探测本机 IP | 返回给目标连接的对外 IP（公网/NAT 场景请显式设置） |
 | `SHELLPOOP_SESSION_KEEPALIVE` | `3600` | 交互超时（秒） |
+| `SHELLPOOP_API_KEY` | 空（不认证） | API 密钥；设置后所有 API 需携带该密钥 |
+
+## API 密钥认证
+
+在 `.env` 中设置 `SHELLPOOP_API_KEY` 后，即启用 API 密钥认证（未设置则不启用，完全向后兼容）。
+
+```bash
+# 生成一个随机密钥
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+# SHELLPOOP_API_KEY=生成的密钥
+```
+
+启用后所有受保护请求需在请求头中携带密钥：
+
+```bash
+curl -H "Authorization: Bearer $(cat /path/to/key)" http://127.0.0.1:8000/shell
+# 或
+curl -H "X-API-Key: my-key" http://127.0.0.1:8000/shell
+```
+
+- 未带密钥或密钥错误 → 返回 `401`（`WWW-Authenticate: Bearer`）。
+- **WebUI**：启用认证后会自动弹出登录页；登录后密钥保存在浏览器 localStorage，并提供「登出」按钮清除。
+- 校验使用 `secrets.compare_digest`，避免时序侧信道。
+- **反向 shell 监听端口本身不走 HTTP 认证**——任何能连到该端口的 TCP 客户端都可以建立 shell。如需在网络层限制，请用防火墙只允许特定来源 IP 访问端口池。
 
 ## 目录结构
 
@@ -128,5 +152,7 @@ cp .env.example .env
 | `GET` | `/shell/{id}/output` | 拉取待处理输出（增量轮询） |
 | `DELETE` | `/shell/{id}` | 删除并关闭 shell |
 | `GET` | `/status` | 兼容别名，等价于 `GET /shell` |
+| `POST` | `/login` | 校验 API 密钥（WebUI 登录用） |
+| `GET` | `/auth` | 查询是否启用了认证 |
 
 详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。

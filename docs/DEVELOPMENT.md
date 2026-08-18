@@ -126,6 +126,14 @@ DELETE /shell/{session_id}   # 200 {"ok": true, "deleted": "..."} 或 404
 GET /status                  # 等价于 GET /shell
 ```
 
+### 认证
+- 在 `.env` 中设置 `SHELLPOOP_API_KEY` 后启用认证；`settings.api_key` 为空时所有请求放行（生产未配置默认不认证）。
+- 认证实现在 `main.py` 的 `require_api_key` 中间件（`@app.middleware("http")`），校验 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`，使用 `secrets.compare_digest` 防时序侧信道。
+- **放行路径**：`OPTIONS` 预检、`/static/*`、`/`、`/login`、`/auth`——WebUI 页面与登录需要公开访问，数据接口全部受保护。
+- `POST /login` 供 WebUI 校验密钥；`GET /auth` 返回 `{"auth": bool}` 供前端判断是否显示登录页。
+- **新增受保护端点**：无需额外处理，中间件自动覆盖所有路由。
+- **注意**：反弹 shell 监听端口走原始 TCP，不受此 HTTP 认证保护；如需网络层限制请用防火墙按源 IP 过滤端口池。
+
 ## 交互模型（重要）
 
 Shell 的输入 / 输出是**异步双向流**，与 HTTP 请求-响应天然不完全匹配。当前采用以下约定：

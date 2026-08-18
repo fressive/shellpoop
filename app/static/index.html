@@ -66,6 +66,20 @@
   .toast { position:fixed; bottom:20px; right:20px; background:var(--panel2); border:1px solid var(--border);
            padding:10px 14px; border-radius:8px; opacity:0; transition:opacity .2s; z-index:10; }
   .toast.show { opacity:1; }
+
+  /* 登录遮罩 */
+  #login-overlay { position:fixed; inset:0; background:rgba(8,10,14,.82); display:none;
+                   align-items:center; justify-content:center; z-index:20; backdrop-filter:blur(3px); }
+  #login-overlay.show { display:flex; }
+  .login-card { background:var(--panel); border:1px solid var(--border); border-radius:12px;
+                padding:28px 32px; width:min(380px, 90vw); }
+  .login-card h1 { font-size:17px; margin:0 0 4px; }
+  .login-card .note { color:var(--muted); font-size:12px; margin-bottom:18px; }
+  .login-card input { width:100%; background:var(--panel2); color:var(--text); border:1px solid var(--border);
+                      border-radius:6px; padding:10px; font:inherit; outline:none; margin-bottom:12px; }
+  .login-card input:focus { border-color:var(--accent); }
+  .login-card .err { color:var(--err); font-size:12px; min-height:16px; margin-bottom:8px; }
+  .login-card .row { display:flex; gap:8px; justify-content:flex-end; }
 </style>
 </head>
 <body>
@@ -73,6 +87,7 @@
   <h1>🐚 ShellPoop</h1>
   <span class="sub" id="api-addr">REST API</span>
   <div class="spacer"></div>
+  <button class="btn ghost sm" id="btn-logout" style="display:none" title="注销（清除本地保存的密钥）">登出</button>
   <button class="btn" id="btn-create">＋ 新建 Shell</button>
 </header>
 
@@ -99,18 +114,84 @@
   </section>
 </main>
 
+<!-- 登录遮罩（仅在服务端启用 API 密钥认证时出现） -->
+<div id="login-overlay">
+  <div class="login-card">
+    <h1>🐚 ShellPoop 登录</h1>
+    <div class="note">服务端已启用 API 密钥认证，请输入密钥以继续。</div>
+    <input id="api-key-input" type="password" placeholder="API 密钥" autocomplete="current-password" spellcheck="false" />
+    <div class="err" id="login-err"></div>
+    <div class="row">
+      <button class="btn" id="btn-login">登录</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
 const $ = s => document.querySelector(s);
+
+// ---------- 认证 ----------
+let apiKey = localStorage.getItem('shellpoop_key') || '';
+
+function authHeaders(extra={}){
+  if(apiKey) extra['Authorization'] = 'Bearer ' + apiKey;
+  return extra;
+}
+
+function showLogin(){
+  $('#login-overlay').classList.add('show');
+  $('#login-err').textContent = '';
+  setTimeout(()=>$('#api-key-input').focus(), 50);
+}
+function hideLogin(){ $('#login-overlay').classList.remove('show'); }
+
+async function doLogin(){
+  const k = $('#api-key-input').value.trim();
+  if(!k){ $('#login-err').textContent = '请输入密钥'; return; }
+  try{
+    const r = await fetch('/login', {method:'POST', headers:{'Content-Type':'application/json'},
+                                     body: JSON.stringify({api_key: k})});
+    const j = await r.json();
+    if(r.ok && j.ok){ apiKey = k; localStorage.setItem('shellpoop_key', k); }
+    else{ $('#login-err').textContent = j.detail || '密钥无效'; return; }
+  }catch(e){ $('#login-err').textContent = '登录请求失败: ' + e; return; }
+  hideLogin(); $('#btn-logout').style.display = ''; refresh();
+}
+
+async function initAuth(){
+  try{
+    const r = await fetch('/auth');
+    const j = await r.json();
+    if(!j.auth){                       // 服务端未启用认证
+      $('#btn-logout').style.display = 'none';
+      refresh(); return;
+    }
+    $('#btn-logout').style.display = '';
+    if(!apiKey){ showLogin(); return; }
+    const tr = await fetch('/shell', {headers: authHeaders()});
+    if(tr.status === 401){ apiKey=''; localStorage.removeItem('shellpoop_key'); showLogin(); }
+    else if(tr.ok){ hideLogin(); refresh(); }
+  }catch(_){ refresh(); }              // 服务端暂不可达，照常尝试
+}
+
+$('#btn-login').addEventListener('click', doLogin);
+$('#api-key-input').addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
+$('#btn-logout').addEventListener('click', ()=>{
+  apiKey=''; localStorage.removeItem('shellpoop_key'); showLogin();
+});
+
+// ---------- API ----------
 const api = {
-  create:  () => fetch('/shell', {method:'POST'}),
-  list:    () => fetch('/shell'),
-  status:  id => fetch('/shell/'+id),
-  exec:    (id, cmd) => fetch('/shell/'+id+'/exec', {method:'POST', headers:{'Content-Type':'application/json'},
+  create:  ()=>fetch('/shell', {method:'POST', headers:authHeaders()}),
+  list:    ()=>fetch('/shell', {headers:authHeaders()}),
+  status:  id=>fetch('/shell/'+id, {headers:authHeaders()}),
+  exec:    (id, cmd)=>fetch('/shell/'+id+'/exec', {method:'POST',
+                    headers:authHeaders({'Content-Type':'application/json'}),
                     body: JSON.stringify({cmd, timeout:5})}),
-  output:  id => fetch('/shell/'+id+'/output'),
-  del:     id => fetch('/shell/'+id, {method:'DELETE'}),
+  output:  id=>fetch('/shell/'+id+'/output', {headers:authHeaders()}),
+  del:     id=>fetch('/shell/'+id, {method:'DELETE', headers:authHeaders()}),
 };
 
 let shells = [];
@@ -156,6 +237,7 @@ async function doCopy(txt){
 // ---------- 会话列表 ----------
 async function refresh(){
   const r = await api.list();
+  if(r.status === 401){ showLogin(); return; }
   if(!r.ok){ return; }
   const data = await r.json();
   shells = data.shells || [];
@@ -245,6 +327,7 @@ async function run(cmd){
   if(!s.connected){ out.insertAdjacentHTML('beforeend', '<span class="sys">会话未连接，无法执行。</span>\n'); return; }
   try{
     const r = await api.exec(current, cmd);
+    if(r.status === 401){ showLogin(); return; }
     const j = await r.json();
     if(!r.ok){ out.insertAdjacentHTML('beforeend', `<span class="sys">错误: ${esc(j.detail||r.status)}</span>\n`); }
     else if(j.output){ out.insertAdjacentHTML('beforeend', esc(j.output) + '\n'); }
@@ -273,6 +356,7 @@ $('#cmd').addEventListener('keydown', async e=>{
 // ---------- 顶部按钮 ----------
 $('#btn-create').addEventListener('click', async ()=>{
   const r = await api.create();
+  if(r.status === 401){ showLogin(); return; }
   if(!r.ok){ toast('创建失败: '+r.status); return; }
   const s = await r.json();
   refresh();
@@ -291,7 +375,7 @@ $('#btn-del').addEventListener('click', async ()=>{
 });
 
 // 启动
-refresh();
+initAuth();
 setInterval(refresh, 3000);
 </script>
 </body>

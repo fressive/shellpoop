@@ -15,11 +15,12 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -42,6 +43,56 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ---------------------------------------------------------------- 认证
+# 未配置 SHELLPOOP_API_KEY 时认证自动关闭，所有请求放行（向后兼容）。
+# 启用后，受保护路径需在请求头携带密钥：
+#   Authorization: Bearer <key>    或    X-API-Key: <key>
+_PUBLIC_PATHS = {"/", "/login", "/auth"}
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    if not settings.api_key:
+        return await call_next(request)
+    # CORS 预检 / 静态资源 / WebUI 页面 / 登录及状态接口放行
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    if request.url.path.startswith("/static") or request.url.path in _PUBLIC_PATHS:
+        return await call_next(request)
+
+    auth_header = request.headers.get("Authorization", "")
+    key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    if not key:
+        key = request.headers.get("X-API-Key", "").strip()
+    if key and secrets.compare_digest(key, settings.api_key):
+        return await call_next(request)
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "无效或缺失的 API 密钥"},
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+class LoginBody(BaseModel):
+    api_key: str
+
+
+@app.post("/login")
+def login(body: LoginBody):
+    """校验用户提交的 API 密钥（供 WebUI 登录页调用）。"""
+    if not settings.api_key:
+        return {"ok": True, "auth": False}
+    if secrets.compare_digest(body.api_key, settings.api_key):
+        return {"ok": True, "auth": True}
+    raise HTTPException(status_code=401, detail="无效的 API 密钥")
+
+
+@app.get("/auth")
+def auth_status():
+    """查询服务是否启用了 API 密钥认证。"""
+    return {"auth": bool(settings.api_key), "scheme": "Bearer"}
 
 
 # ---------------------------------------------------------------- 请求模型
@@ -193,9 +244,10 @@ def main() -> None:
     """CLI 入口：`shellpoop` 启动服务。"""
     import uvicorn
 
+    auth = f"已启用 (SHELLPOOP_API_KEY)" if settings.api_key else "未启用（无需认证）"
     print(
         f"[ShellPoop] REST API + WebUI 已启动: "
         f"http://{settings.http_host}:{settings.http_port}  "
-        f"(advertise ip={settings.advertise_host}, 端口池 {settings.port_min}-{settings.port_max})"
+        f"(advertise ip={settings.advertise_host}, 端口池 {settings.port_min}-{settings.port_max}, 认证: {auth})"
     )
     uvicorn.run("app.main:app", host=settings.http_host, port=settings.http_port)

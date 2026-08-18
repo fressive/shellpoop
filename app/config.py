@@ -58,5 +58,10 @@ class Settings:
     # 交互超时相关（秒）
     session_keepalive: int = int(_env("SHELLPOOP_SESSION_KEEPALIVE", "3600"))
 
+    # API 密钥认证
+    # 留空则不启用认证（默认）；设置后所有 API 请求需在 Header 中携带
+    # `Authorization: Bearer <key>` 或 `X-API-Key: <key>`。
+    api_key: str = _env("SHELLPOOP_API_KEY", "")
+
 
 settings = Settings()
