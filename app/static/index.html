@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ShellPoop · 反弹 Shell 管理器</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b;
+    --border: #2a2f3a; --text: #d7dbe2; --muted: #8b93a1;
+    --accent: #4f8cff; --ok: #3ecf8e; --err: #ff5c6c; --warn: #ffb454;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; }
+  header { display:flex; align-items:center; gap:16px; padding:14px 20px;
+           border-bottom:1px solid var(--border); background:var(--panel); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:16px; margin:0; letter-spacing:.5px; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .spacer { flex:1; }
+  .btn { background:var(--accent); color:#fff; border:none; padding:8px 14px; border-radius:6px;
+         cursor:pointer; font:inherit; font-weight:600; }
+  .btn:hover { filter:brightness(1.1); }
+  .btn.ghost { background:var(--panel2); color:var(--text); border:1px solid var(--border); }
+  .btn.danger { background:var(--err); }
+  .btn.sm { padding:4px 8px; font-size:12px; border-radius:5px; }
+  main { display:grid; grid-template-columns: minmax(340px, 5fr) minmax(0, 7fr);
+         gap:0; height:calc(100vh - 53px); }
+  @media (max-width: 860px) { main { grid-template-columns:1fr; height:auto; } }
+
+  /* 会话列表 */
+  #sessions { border-right:1px solid var(--border); overflow-y:auto; padding:14px; }
+  #sessions h2 { font-size:13px; color:var(--muted); margin:0 0 10px; text-transform:uppercase; letter-spacing:1px; }
+  .session { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px;
+             margin-bottom:10px; cursor:pointer; transition:border-color .12s; }
+  .session:hover { border-color:var(--accent); }
+  .session.active { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+  .session .row { display:flex; align-items:center; gap:8px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--err); flex:none; }
+  .dot.on { background:var(--ok); box-shadow:0 0 6px var(--ok); }
+  .session .ep { font-weight:700; }
+  .session .meta { color:var(--muted); font-size:12px; margin-top:4px; word-break:break-all; }
+  .session .actions { display:flex; gap:6px; margin-top:8px; }
+  .empty { color:var(--muted); text-align:center; padding:30px 0; }
+
+  /* 终端 */
+  #terminal { display:flex; flex-direction:column; height:100%; min-height:400px; }
+  #term-bar { padding:10px 14px; border-bottom:1px solid var(--border); background:var(--panel);
+              display:flex; align-items:center; gap:8px; }
+  #term-bar .ep { font-weight:700; }
+  #term-bar .state { color:var(--muted); font-size:12px; }
+  #term-out { flex:1; overflow-y:auto; padding:12px 14px; white-space:pre-wrap; word-break:break-word;
+              background:#0a0c10; font-size:13px; line-height:1.55; }
+  #term-out .sys { color:var(--warn); }
+  .payload { margin:8px 0; display:flex; gap:8px; align-items:flex-start; }
+  .payload .tag { color:var(--muted); flex:none; width:70px; }
+  .payload .cmd { background:#0a0c10; border:1px solid var(--border); border-radius:5px;
+                  padding:5px 8px; cursor:pointer; flex:1; overflow-x:auto; }
+  .payload .cmd:hover { border-color:var(--accent); }
+  .payload .cp { color:var(--accent); cursor:pointer; flex:none; user-select:none; }
+  #term-in { display:flex; gap:0; border-top:1px solid var(--border); }
+  #term-in .ps { color:var(--accent); padding:10px 8px 10px 14px; background:var(--panel2); }
+  #cmd { flex:1; background:var(--panel2); color:var(--text); border:none; outline:none;
+         padding:10px; font:inherit; }
+  #cmd::placeholder { color:var(--muted); }
+  .toast { position:fixed; bottom:20px; right:20px; background:var(--panel2); border:1px solid var(--border);
+           padding:10px 14px; border-radius:8px; opacity:0; transition:opacity .2s; z-index:10; }
+  .toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🐚 ShellPoop</h1>
+  <span class="sub" id="api-addr">REST API</span>
+  <div class="spacer"></div>
+  <button class="btn" id="btn-create">＋ 新建 Shell</button>
+</header>
+
+<main>
+  <section id="sessions">
+    <h2>会话列表</h2>
+    <div id="session-list"><div class="empty">暂无会话，点击右上角「新建 Shell」</div></div>
+  </section>
+
+  <section id="terminal">
+    <div id="term-bar">
+      <span class="dot" id="term-dot"></span>
+      <span class="ep" id="term-ep">未选择会话</span>
+      <span class="state" id="term-state"></span>
+      <div class="spacer"></div>
+      <button class="btn ghost sm" id="btn-copy">复制反弹命令</button>
+      <button class="btn danger sm" id="btn-del">关闭</button>
+    </div>
+    <div id="term-out"><span class="sys">选择一个会话开始交互。命令通过 REST 执行，输出实时返回。</span></div>
+    <div id="term-in">
+      <span class="ps" id="term-ps">$</span>
+      <input id="cmd" placeholder="输入命令，回车执行（Enter）" autocomplete="off" />
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const api = {
+  create:  () => fetch('/shell', {method:'POST'}),
+  list:    () => fetch('/shell'),
+  status:  id => fetch('/shell/'+id),
+  exec:    (id, cmd) => fetch('/shell/'+id+'/exec', {method:'POST', headers:{'Content-Type':'application/json'},
+                    body: JSON.stringify({cmd, timeout:5})}),
+  output:  id => fetch('/shell/'+id+'/output'),
+  del:     id => fetch('/shell/'+id, {method:'DELETE'}),
+};
+
+let shells = [];
+let current = null;          // 当前会话 id
+let outputCursor = null;     // 记录已显示的输出长度，用于增量轮询
+
+function toast(msg, ms=2000){
+  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove('show'), ms);
+}
+
+function esc(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
+
+// ---------- 会话列表 ----------
+async function refresh(){
+  const r = await api.list();
+  if(!r.ok){ return; }
+  const data = await r.json();
+  shells = data.shells || [];
+  renderList();
+  $('#api-addr').textContent = `共 ${data.total} 个 · ${data.connected} 已连接`;
+  if(current && !shells.find(s=>s.id===current)){ current=null; renderTerm(); }
+}
+
+function renderList(){
+  const box = $('#session-list');
+  if(!shells.length){ box.innerHTML = '<div class="empty">暂无会话，点击右上角「新建 Shell」</div>'; return; }
+  box.innerHTML = shells.map(s => `
+    <div class="session ${s.id===current?'active':''}" data-id="${s.id}">
+      <div class="row">
+        <span class="dot ${s.connected?'on':''}"></span>
+        <span class="ep">${esc(s.endpoint)}</span>
+      </div>
+      <div class="meta">id: ${esc(s.id)}${s.client_ip?' · 主机: '+esc(s.client_ip):' · 等待连接…'}</div>
+      <div class="actions">
+        <button class="btn sm ghost" data-act="open">打开</button>
+        <button class="btn sm ghost" data-act="copy">复制命令</button>
+        <button class="btn sm danger" data-act="del">删除</button>
+      </div>
+    </div>`).join('');
+}
+
+$('#session-list').addEventListener('click', async e=>{
+  const btn = e.target.closest('[data-act]'); if(!btn) return;
+  const card = e.target.closest('.session'); const id = card.dataset.id;
+  const s = shells.find(x=>x.id===id);
+  if(btn.dataset.act==='open'){ select(id); }
+  else if(btn.dataset.act==='copy'){
+    try{ await navigator.clipboard.writeText(s.connect_command); toast('反弹命令已复制'); }
+    catch{ toast(s.connect_command, 4000); }
+  }
+  else if(btn.dataset.act==='del'){
+    if(!confirm(`删除会话 ${id}？`)) return;
+    await api.del(id); if(current===id) current=null; renderTerm(); refresh();
+  }
+});
+
+function select(id){
+  current = id;
+  outputCursor = null;
+  renderList(); renderTerm();
+  $('#cmd').focus();
+}
+
+// ---------- 终端 ----------
+function renderTerm(){
+  if(!current){
+    $('#term-ep').textContent = '未选择会话';
+    $('#term-state').textContent = '';
+    $('#term-dot').className = 'dot';
+    $('#term-ps').textContent = '$';
+    $('#term-out').innerHTML = '<span class="sys">选择一个会话开始交互。</span>';
+    return;
+  }
+  const s = shells.find(x=>x.id===current);
+  $('#term-ep').textContent = s.endpoint;
+  $('#term-state').textContent = s.connected
+      ? ('已连接 ' + (s.client_ip||'')) : '未连接（等待目标反向连接…）';
+  $('#term-dot').className = 'dot ' + (s.connected?'on':'');
+  $('#term-ps').textContent = s.connected ? (s.client_ip||'shell') + ' $' : '…';
+  if(!s.connected){
+    const ps = s.payloads || {};
+    const rows = Object.entries(ps).map(([k,v]) =>
+      `<div class="payload"><span class="tag">[${esc(k)}]</span>` +
+      `<span class="cmd" data-copy="${esc(v)}">${esc(v)}</span>` +
+      `<span class="cp" data-copy="${esc(v)}">⧉ 复制</span></div>`).join('');
+    $('#term-out').innerHTML =
+      `<span class="sys">尚未连接。在目标上选择一种方式执行（bash -c 兼容 zsh/bash，点击命令或「复制」）：</span>\n${rows}`;
+  }
+}
+
+// 点击 payload 复制
+$('#term-out').addEventListener('click', async e=>{
+  const el = e.target.closest('[data-copy]'); if(!el) return;
+  const txt = el.dataset.copy;
+  try{ await navigator.clipboard.writeText(txt); toast('已复制'); }
+  catch{ toast(txt, 4000); }
+});
+
+// 执行命令并显示输出
+async function run(cmd){
+  const out = $('#term-out');
+  if(!current){ toast('请先选择一个会话'); return; }
+  out.insertAdjacentHTML('beforeend', `<span class="sys"># ${esc(cmd)}</span>\n`);
+  const s = shells.find(x=>x.id===current);
+  if(!s.connected){ out.insertAdjacentHTML('beforeend', '<span class="sys">会话未连接，无法执行。</span>\n'); return; }
+  try{
+    const r = await api.exec(current, cmd);
+    const j = await r.json();
+    if(!r.ok){ out.insertAdjacentHTML('beforeend', `<span class="sys">错误: ${esc(j.detail||r.status)}</span>\n`); }
+    else if(j.output){ out.insertAdjacentHTML('beforeend', esc(j.output) + '\n'); }
+  }catch(err){ out.insertAdjacentHTML('beforeend', `<span class="sys">请求失败: ${esc(err)}</span>\n`); }
+  out.scrollTop = out.scrollHeight;
+}
+
+// 增量轮询：持续拉取新输出（用于后台进程/实时交互）
+async function pollOutput(){
+  if(!current) return;
+  try{
+    const r = await api.output(current);
+    if(r.ok){ const j = await r.json(); if(j.output){
+      const out = $('#term-out');
+      out.insertAdjacentHTML('beforeend', esc(j.output) + '\n');
+      out.scrollTop = out.scrollHeight;
+    }}
+  }catch(_){}
+}
+setInterval(pollOutput, 2000);
+
+$('#cmd').addEventListener('keydown', async e=>{
+  if(e.key==='Enter'){ const v=$('#cmd').value; if(!v.trim()) return; $('#cmd').value=''; await run(v); }
+});
+
+// ---------- 顶部按钮 ----------
+$('#btn-create').addEventListener('click', async ()=>{
+  const r = await api.create();
+  if(!r.ok){ toast('创建失败: '+r.status); return; }
+  const s = await r.json();
+  refresh();
+  toast(`已创建 ${s.endpoint}`);
+});
+
+$('#btn-copy').addEventListener('click', async ()=>{
+  const s = shells.find(x=>x.id===current); if(!s) return;
+  try{ await navigator.clipboard.writeText(s.connect_command); toast('反弹命令已复制'); }
+  catch{ toast(s.connect_command, 4000); }
+});
+
+$('#btn-del').addEventListener('click', async ()=>{
+  if(!current) return;
+  if(!confirm(`删除会话 ${current}？`)) return;
+  await api.del(current); current=null; renderTerm(); refresh();
+});
+
+// 启动
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

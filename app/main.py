@@ -1,0 +1,201 @@
+"""ShellPoop —— REST API 主入口。
+
+统一的 `/shell` REST 资源，覆盖：创建、查询、执行命令、删除。
+
+    POST   /shell           创建（分配一个反弹 shell 端口）
+    PUT    /shell/{id}      创建（指定 id，幂等；即 CREATE 语义）
+    GET    /shell           列出所有 shell（含连接状态）
+    GET    /shell/{id}      查询单个 shell 的状态
+    POST   /shell/{id}/exec 向 shell 发送命令并返回输出
+    DELETE /shell/{id}      删除/关闭 shell
+
+另有兼容别名：
+    GET    /status          等价于 GET /shell
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .config import settings
+from .manager import SessionManager
+
+manager = SessionManager(
+    listen_host=settings.listen_host,
+    advertise_host=settings.advertise_host,
+    port_min=settings.port_min,
+    port_max=settings.port_max,
+)
+
+app = FastAPI(title="ShellPoop", version="0.1.0", description="Reverse shell manager (REST API)")
+
+# 允许 WebUI 从其它端口/域名跨域访问，便于二次开发。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------- 请求模型
+class CreateBody(BaseModel):
+    """可选：创建时自定义部分字段。"""
+    note: str | None = None
+
+
+class ExecBody(BaseModel):
+    cmd: str
+    timeout: float = 5.0
+
+
+# ---------------------------------------------------------------- 创建
+@app.post("/shell", status_code=201)
+def create_shell(body: CreateBody | None = None):
+    """创建新的反弹 shell 会话，返回可用的 ip:port。"""
+    try:
+        session = manager.create()
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    data = session.to_dict()
+    data["note"] = body.note if body else None
+    return data
+
+
+@app.put("/shell/{session_id}", status_code=201)
+def create_shell_named(session_id: str):
+    """以显式 id 创建会话（CREATE 语义，幂等：已存在则直接返回）。"""
+    existing = manager.get(session_id)
+    if existing:
+        return existing.to_dict()
+    try:
+        session = manager.create(session_id=session_id)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return session.to_dict()
+
+
+# ---------------------------------------------------------------- 查询
+@app.get("/shell")
+def list_shells():
+    """列出所有 shell 会话及聚合状态。"""
+    sessions = manager.list()
+    return {
+        "total": len(sessions),
+        "connected": sum(1 for s in sessions if s.connected),
+        "shells": [s.to_dict() for s in sessions],
+    }
+
+
+@app.get("/shell/{session_id}")
+def get_shell(session_id: str):
+    """查询单个 shell 的状态。"""
+    s = manager.get(session_id)
+    if not s:
+        raise HTTPException(status_code=404, detail="shell not found")
+    return s.to_dict()
+
+
+# ---------------------------------------------------------------- 执行命令
+@app.post("/shell/{session_id}/exec")
+async def exec_command(session_id: str, body: ExecBody):
+    """向 shell 发送一条命令并等待输出返回。
+
+    这是一个“请求-响应”式交互：发送命令后持续读取输出，直到输出静默
+    超过约 0.4s 或达到 `timeout`。适合脚本调用；需要持续交互可轮询
+    GET /shell/{id}/output。
+    """
+    session = manager.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="shell not found")
+    if not session.connected:
+        raise HTTPException(status_code=409, detail="shell not connected")
+    try:
+        session.send_command(body.cmd)
+    except ConnectionError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    output = await _collect_output(session, body.timeout)
+    return {"session_id": session_id, "cmd": body.cmd, "output": output}
+
+
+@app.get("/shell/{session_id}/output")
+async def drain_output(session_id: str, idle: float = 0.4):
+    """读取 shell 当前待处理的输出（不发送命令）。
+
+    用于持续交互：每轮读取“自上次读取以来新到的输出”。若当前没有新数据，
+    会等待至多 `idle` 秒。
+    """
+    session = manager.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="shell not found")
+    if not session.connected:
+        raise HTTPException(status_code=409, detail="shell not connected")
+    output = await _collect_output(session, timeout=idle)
+    return {"session_id": session_id, "output": output}
+
+
+# ---------------------------------------------------------------- 删除
+@app.delete("/shell/{session_id}")
+def delete_shell(session_id: str):
+    """删除并关闭一个 shell 会话，释放其端口。"""
+    if not manager.close(session_id):
+        raise HTTPException(status_code=404, detail="shell not found")
+    return {"ok": True, "deleted": session_id}
+
+
+# ---------------------------------------------------------------- 兼容别名
+@app.get("/status")
+def status_alias():
+    """兼容别名：等价于 GET /shell。"""
+    return list_shells()
+
+
+# ---------------------------------------------------------------- 工具
+async def _collect_output(session, timeout: float, idle: float = 0.4) -> str:
+    """读取输出，直到输出静默超过 idle 秒或累计超时 timeout 秒。返回 UTF-8 字符串。"""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    collected = bytearray()
+    last_data: float | None = None
+
+    while True:
+        chunk = await asyncio.to_thread(session.read_available, 0.2)
+        now = loop.time()
+        if chunk:
+            collected += chunk
+            last_data = now
+        elif last_data is not None and (now - last_data) >= idle:
+            break
+        if now >= deadline:
+            break
+    return bytes(collected).decode(errors="replace")
+
+
+# ---------------------------------------------------------------- WebUI
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@app.get("/")
+def index():
+    return FileResponse(_STATIC_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+
+
+def main() -> None:
+    """CLI 入口：`shellpoop` 启动服务。"""
+    import uvicorn
+
+    print(
+        f"[ShellPoop] REST API + WebUI 已启动: "
+        f"http://{settings.http_host}:{settings.http_port}  "
+        f"(advertise ip={settings.advertise_host}, 端口池 {settings.port_min}-{settings.port_max})"
+    )
+    uvicorn.run("app.main:app", host=settings.http_host, port=settings.http_port)
