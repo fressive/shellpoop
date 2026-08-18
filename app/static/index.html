@@ -124,6 +124,35 @@ function toast(msg, ms=2000){
 
 function esc(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
 
+// 复制文本到剪贴板。
+// 优先用 Clipboard API（需安全上下文：localhost / HTTPS）；在 http://局域网IP
+// 等非安全上下文中它不可用，此时降级用隐藏 textarea + execCommand。
+async function copyText(txt){
+  if(navigator.clipboard && window.isSecureContext){
+    try{ await navigator.clipboard.writeText(txt); return true; }catch(_){}
+  }
+  const ta=document.createElement('textarea');
+  ta.value=txt; ta.setAttribute('readonly','');
+  ta.style.position='fixed'; ta.style.left='-9999px'; ta.style.top='0';
+  document.body.appendChild(ta);
+  ta.select(); ta.setSelectionRange(0, ta.value.length);
+  let ok=false;
+  try{ ok=document.execCommand('copy'); }catch(_){ ok=false; }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+// 复制并提示结果；彻底失败时把内容显示在终端里方便手动选择复制。
+async function doCopy(txt){
+  if(await copyText(txt)){ toast('已复制'); return; }
+  const out=$('#term-out');
+  out.insertAdjacentHTML('beforeend',
+    `<span class="sys">⚠ 自动复制失败（浏览器限制），请手动选择下方内容复制：</span>\n` +
+    `<div style="user-select:all; background:#0a0c10; border:1px solid var(--border); border-radius:5px; padding:6px 8px; margin:4px 0;">${esc(txt)}</div>\n`);
+  out.scrollTop=out.scrollHeight;
+  toast('自动复制失败，已显示在终端');
+}
+
 // ---------- 会话列表 ----------
 async function refresh(){
   const r = await api.list();
@@ -159,8 +188,7 @@ $('#session-list').addEventListener('click', async e=>{
   const s = shells.find(x=>x.id===id);
   if(btn.dataset.act==='open'){ select(id); }
   else if(btn.dataset.act==='copy'){
-    try{ await navigator.clipboard.writeText(s.connect_command); toast('反弹命令已复制'); }
-    catch{ toast(s.connect_command, 4000); }
+    doCopy(s.connect_command);
   }
   else if(btn.dataset.act==='del'){
     if(!confirm(`删除会话 ${id}？`)) return;
@@ -203,11 +231,9 @@ function renderTerm(){
 }
 
 // 点击 payload 复制
-$('#term-out').addEventListener('click', async e=>{
+$('#term-out').addEventListener('click', e=>{
   const el = e.target.closest('[data-copy]'); if(!el) return;
-  const txt = el.dataset.copy;
-  try{ await navigator.clipboard.writeText(txt); toast('已复制'); }
-  catch{ toast(txt, 4000); }
+  doCopy(el.dataset.copy);
 });
 
 // 执行命令并显示输出
@@ -253,10 +279,9 @@ $('#btn-create').addEventListener('click', async ()=>{
   toast(`已创建 ${s.endpoint}`);
 });
 
-$('#btn-copy').addEventListener('click', async ()=>{
+$('#btn-copy').addEventListener('click', ()=>{
   const s = shells.find(x=>x.id===current); if(!s) return;
-  try{ await navigator.clipboard.writeText(s.connect_command); toast('反弹命令已复制'); }
-  catch{ toast(s.connect_command, 4000); }
+  doCopy(s.connect_command);
 });
 
 $('#btn-del').addEventListener('click', async ()=>{
