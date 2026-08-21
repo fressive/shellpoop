@@ -4,6 +4,9 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>ShellPoop · 反弹 Shell 管理器</title>
+<link rel="stylesheet" href="/static/xterm.css" />
+<script src="/static/xterm.js"></script>
+<script src="/static/xterm-addon-fit.js"></script>
 <style>
   :root {
     --bg: #0f1115; --panel: #171a21; --panel2: #1e222b;
@@ -11,10 +14,16 @@
     --accent: #4f8cff; --ok: #3ecf8e; --err: #ff5c6c; --warn: #ffb454;
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body { margin: 0; background: var(--bg); color: var(--text);
-         font: 14px/1.5 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; }
+         font-family: "Cascadia Mono", "JetBrains Mono", "Fira Code", ui-monospace,
+                      "SF Mono", Menlo, Consolas, "Noto Sans Mono CJK SC",
+                      "Noto Sans Mono", monospace;
+         font-size: 14px; line-height: 1.5;
+         font-variant-ligatures: none;
+         display: flex; flex-direction: column; overflow: hidden; }
   header { display:flex; align-items:center; gap:16px; padding:14px 20px;
-           border-bottom:1px solid var(--border); background:var(--panel); position:sticky; top:0; z-index:5; }
+           border-bottom:1px solid var(--border); background:var(--panel); flex:none; }
   header h1 { font-size:16px; margin:0; letter-spacing:.5px; }
   header .sub { color:var(--muted); font-size:12px; }
   .spacer { flex:1; }
@@ -24,12 +33,14 @@
   .btn.ghost { background:var(--panel2); color:var(--text); border:1px solid var(--border); }
   .btn.danger { background:var(--err); }
   .btn.sm { padding:4px 8px; font-size:12px; border-radius:5px; }
-  main { display:grid; grid-template-columns: minmax(340px, 5fr) minmax(0, 7fr);
-         gap:0; height:calc(100vh - 53px); }
-  @media (max-width: 860px) { main { grid-template-columns:1fr; height:auto; } }
+  main { display:grid; grid-template-columns: minmax(260px, 3fr) minmax(0, 9fr);
+         gap:0; flex:1; min-height:0; }
+  @media (max-width: 860px) {
+    main { grid-template-columns:1fr; grid-template-rows: minmax(0,2fr) minmax(0,3fr); }
+  }
 
   /* 会话列表 */
-  #sessions { border-right:1px solid var(--border); overflow-y:auto; padding:14px; }
+  #sessions { border-right:1px solid var(--border); overflow-y:auto; min-height:0; padding:14px; }
   #sessions h2 { font-size:13px; color:var(--muted); margin:0 0 10px; text-transform:uppercase; letter-spacing:1px; }
   .session { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px;
              margin-bottom:10px; cursor:pointer; transition:border-color .12s; }
@@ -44,7 +55,7 @@
   .empty { color:var(--muted); text-align:center; padding:30px 0; }
 
   /* 终端 */
-  #terminal { display:flex; flex-direction:column; height:100%; min-height:400px; }
+  #terminal { display:flex; flex-direction:column; height:100%; min-height:0; }
   #term-bar { padding:10px 14px; border-bottom:1px solid var(--border); background:var(--panel);
               display:flex; align-items:center; gap:8px; }
   #term-bar .ep { font-weight:700; }
@@ -52,6 +63,8 @@
   #term-out { flex:1; overflow-y:auto; padding:12px 14px; white-space:pre-wrap; word-break:break-word;
               background:#0a0c10; font-size:13px; line-height:1.55; }
   #term-out .sys { color:var(--warn); }
+  /* 交互模式（xterm.js）容器：开启时替代 #term-out 与 #term-in */
+  #term-xterm { flex:1; display:none; background:#0a0c10; padding:8px 10px; }
   .payload { margin:8px 0; display:flex; gap:8px; align-items:flex-start; }
   .payload .tag { color:var(--muted); flex:none; width:70px; }
   .payload .cmd { background:#0a0c10; border:1px solid var(--border); border-radius:5px;
@@ -103,10 +116,12 @@
       <span class="ep" id="term-ep">未选择会话</span>
       <span class="state" id="term-state"></span>
       <div class="spacer"></div>
+      <button class="btn ghost sm" id="btn-interactive" title="xterm.js + WebSocket 双向交互，支持 TUI（claude/vim 等）">交互模式</button>
       <button class="btn ghost sm" id="btn-copy">复制反弹命令</button>
       <button class="btn danger sm" id="btn-del">关闭</button>
     </div>
     <div id="term-out"><span class="sys">选择一个会话开始交互。命令通过 REST 执行，输出实时返回。</span></div>
+    <div id="term-xterm"></div>
     <div id="term-in">
       <span class="ps" id="term-ps">$</span>
       <input id="cmd" placeholder="输入命令，回车执行（Enter）" autocomplete="off" />
@@ -205,6 +220,156 @@ function toast(msg, ms=2000){
 
 function esc(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
 
+// ---------- ANSI 转义序列 / 控制字符渲染 ----------
+// 把终端输出里的颜色（SGR，含 256 色与真彩）、\r 行覆写（进度条）、
+// \b 退格等渲染成对应效果；无法模拟的序列（光标移动等）安全剥除。
+const ANSI_BASIC = ['#666f7a', '#ff5c6c', '#3ecf8e', '#ffb454',
+                    '#4f8cff', '#c792ea', '#4dd0e1', '#e6e6e6'];
+const ANSI_BRIGHT = ['#8b93a1', '#ff8a95', '#7de3b3', '#ffd08a',
+                     '#8ab4ff', '#ddaaf2', '#9be9f0', '#ffffff'];
+const CUBE = [0, 95, 135, 175, 215, 255];
+
+function color256(n){
+  n = Math.max(0, Math.min(255, n|0));
+  if(n < 16)  return (n >= 8 ? ANSI_BRIGHT : ANSI_BASIC)[n % 8];
+  if(n < 232){ n -= 16; const r=CUBE[(n/36)|0], g=CUBE[((n/6)|0)%6], b=CUBE[n%6];
+               return `rgb(${r},${g},${b})`; }
+  const v = 8 + 10 * (n - 232); return `rgb(${v},${v},${v})`;
+}
+
+let termStyle = {};           // 当前 SGR 样式 {fg,bg,bold,faint,italic,underline}
+let curLine = null;           // 当前行 <span>，用于 \r 覆写 / \b 退格
+let ansiPending = '';         // 被输出分片截断的转义序列，留待下个分片
+let g0Graph = false;          // G0 字符集是否为 DEC 特殊图形（zsh 主题画线框/箭头用）
+let g1Graph = false;          // G1 同上
+let charsetShift = 0;         // 0=G0（SI），1=G1（SO，\x0e）
+
+// DEC Special Graphics（VT100 线框集）：ESC(0 之后按此表翻译
+const DEC_GRAPHICS = {
+  '`':'◆','a':'▒','b':'␉','c':'␌','d':'␍','e':'␊','f':'°','g':'±','h':'␤','i':'␋',
+  'j':'┘','k':'┐','l':'┌','m':'└','n':'┼','o':'⎺','p':'⎻','q':'─','r':'⎼','s':'⎽',
+  't':'├','u':'┤','v':'┴','w':'┬','x':'│','y':'≤','z':'≥','{':'π','|':'≠','}':'£','~':'·'
+};
+
+// 一个完整 token：CSI / OSC / 字符集选择 / 单字符转义 / 控制字符
+// （\t 保留由 pre-wrap 渲染；\r \n \x08 \x0e \x0f 单独处理；其余 C0 丢弃）
+const ANSI_TOKEN = /\x1b\[[0-9;?]*[A-Za-z`]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[()][0B]|\x1b.|\r|\n|\x08|\x0e|\x0f|[\x00-\x08\x0b\x0c\x11-\x1f]/g;
+
+function applySGR(paramStr){
+  const p = paramStr.replace(/:/g, ';').split(';').filter(s=>s!=='').map(Number);
+  const params = p.length ? p : [0];
+  for(let i=0; i<params.length; i++){
+    const n = params[i];
+    if(n===0) termStyle = {};
+    else if(n===1) termStyle.bold = true;
+    else if(n===2) termStyle.faint = true;
+    else if(n===3) termStyle.italic = true;
+    else if(n===4) termStyle.underline = true;
+    else if(n===7){ termStyle.fg = '#171a21'; termStyle.bg = '#d7dbe2'; }  // 反色近似
+    else if(n===22){ delete termStyle.bold; delete termStyle.faint; }
+    else if(n===23) delete termStyle.italic;
+    else if(n===24) delete termStyle.underline;
+    else if(n===27){ delete termStyle.fg; delete termStyle.bg; }
+    else if(n===39) delete termStyle.fg;
+    else if(n===49) delete termStyle.bg;
+    else if(n>=30 && n<=37)  termStyle.fg = ANSI_BASIC[n-30];
+    else if(n>=90 && n<=97)  termStyle.fg = ANSI_BRIGHT[n-90];
+    else if(n>=40 && n<=47)  termStyle.bg = ANSI_BASIC[n-40];
+    else if(n>=100 && n<=107) termStyle.bg = ANSI_BRIGHT[n-100];
+    else if(n===38 || n===48){
+      const mode = params[i+1]; let color = null, skip = 0;
+      if(mode===5){ color = color256(params[i+2]||0); skip = 2; }
+      else if(mode===2){ color = `rgb(${params[i+2]||0},${params[i+3]||0},${params[i+4]||0})`; skip = 4; }
+      if(color){ if(n===38) termStyle.fg = color; else termStyle.bg = color; i += skip; }
+    }
+  }
+}
+
+function ensureLine(){
+  const out = $('#term-out');
+  if(!curLine || !curLine.isConnected || curLine.parentNode !== out){
+    curLine = document.createElement('span');
+    out.appendChild(curLine);
+  }
+  return curLine;
+}
+
+function writeRun(text){
+  if(!text) return;
+  const line = ensureLine();
+  // G0/G1 激活 DEC 图形字符集时翻译线框/符号
+  if((charsetShift ? g1Graph : g0Graph))
+    text = [...text].map(c => DEC_GRAPHICS[c] || c).join('');
+  const s = termStyle;
+  if(!s.fg && !s.bg && !s.bold && !s.faint && !s.italic && !s.underline){
+    line.appendChild(document.createTextNode(text)); return;
+  }
+  const el = document.createElement('span');
+  if(s.fg)   el.style.color = s.fg;
+  if(s.bg)   el.style.backgroundColor = s.bg;
+  if(s.bold) el.style.fontWeight = '700';
+  if(s.faint) el.style.opacity = '.55';
+  if(s.italic) el.style.fontStyle = 'italic';
+  if(s.underline) el.style.textDecoration = 'underline';
+  el.textContent = text;
+  line.appendChild(el);
+}
+
+function backspace(){
+  if(!curLine || !curLine.lastChild) return;
+  const last = curLine.lastChild;
+  if(last.nodeType === 3 && last.textContent.length > 1)
+    last.textContent = last.textContent.slice(0, -1);
+  else curLine.removeChild(last);
+}
+
+// 写入一段原始终端输出（可包含 ANSI 序列与控制字符）
+function termWrite(raw){
+  const out = $('#term-out');
+  let text = ansiPending + raw; ansiPending = '';
+  // 末尾若有不完整的转义序列，缓存到下个分片再解析
+  const ei = text.lastIndexOf('\x1b');
+  if(ei !== -1 && !/^\x1b\[[0-9;?]*[A-Za-z`]|^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|^\x1b[()][0B]|^\x1b./.test(text.slice(ei))){
+    ansiPending = text.slice(ei); text = text.slice(0, ei);
+  }
+  ANSI_TOKEN.lastIndex = 0;
+  let m, last = 0;
+  while((m = ANSI_TOKEN.exec(text))){
+    writeRun(text.slice(last, m.index));
+    const tok = m[0];
+    if(tok === '\n'){ out.appendChild(document.createTextNode('\n')); curLine = null; }
+    else if(tok === '\r'){ if(curLine) curLine.textContent = ''; }
+    else if(tok === '\x08'){ backspace(); }
+    else if(tok === '\x0e'){ charsetShift = 1; }   // SO：切到 G1
+    else if(tok === '\x0f'){ charsetShift = 0; }   // SI：切回 G0
+    // 其余 C0 控制字符（\x07 响铃等）：直接丢弃
+    else if(tok[0] === '\x1b'){
+      const csi = /^\x1b\[([0-9;?]*)([A-Za-z`])$/.exec(tok);
+      const charset = /^\x1b([()])([0B])$/.exec(tok);
+      if(csi && csi[2] === 'm') applySGR(csi[1]);
+      else if(csi && csi[2] === 'K'){ if(curLine) curLine.textContent = ''; }
+      else if(csi && csi[2] === 'J'){
+        if(csi[1].startsWith('2') || csi[1].startsWith('3')){ out.textContent = ''; curLine = null; termStyle = {}; }
+        else if(curLine) curLine.textContent = '';
+      }
+      else if(charset){                            // ESC(0/B 设定 G0，ESC)0/B 设定 G1
+        const on = charset[2] === '0';
+        if(charset[1] === '(') g0Graph = on; else g1Graph = on;
+      }
+      // 其余（光标移动、滚屏等）：无光标模型，安全剥除
+    }
+    last = ANSI_TOKEN.lastIndex;
+  }
+  writeRun(text.slice(last));
+  out.scrollTop = out.scrollHeight;
+}
+
+// 系统提示行（命令回显、错误等）：插入后使 curLine 失效，避免后续输出错位
+function termSys(html){
+  $('#term-out').insertAdjacentHTML('beforeend', html);
+  curLine = null;
+}
+
 // 复制文本到剪贴板。
 // 优先用 Clipboard API（需安全上下文：localhost / HTTPS）；在 http://局域网IP
 // 等非安全上下文中它不可用，此时降级用隐藏 textarea + execCommand。
@@ -227,8 +392,7 @@ async function copyText(txt){
 async function doCopy(txt){
   if(await copyText(txt)){ toast('已复制'); return; }
   const out=$('#term-out');
-  out.insertAdjacentHTML('beforeend',
-    `<span class="sys">⚠ 自动复制失败（浏览器限制），请手动选择下方内容复制：</span>\n` +
+  termSys(`<span class="sys">⚠ 自动复制失败（浏览器限制），请手动选择下方内容复制：</span>\n` +
     `<div style="user-select:all; background:#0a0c10; border:1px solid var(--border); border-radius:5px; padding:6px 8px; margin:4px 0;">${esc(txt)}</div>\n`);
   out.scrollTop=out.scrollHeight;
   toast('自动复制失败，已显示在终端');
@@ -279,6 +443,7 @@ $('#session-list').addEventListener('click', async e=>{
 });
 
 function select(id){
+  if(!shells.find(x=>x.id===id)) return;   // 会话不存在（可能已被删除）
   current = id;
   outputCursor = null;
   renderList(); renderTerm();
@@ -287,6 +452,9 @@ function select(id){
 
 // ---------- 终端 ----------
 function renderTerm(){
+  exitInteractive();                 // 终端重建前先断开交互通道
+  curLine = null; termStyle = {};      // 终端已重建，渲染状态失效
+  g0Graph = g1Graph = false; charsetShift = 0;
   if(!current){
     $('#term-ep').textContent = '未选择会话';
     $('#term-state').textContent = '';
@@ -320,34 +488,88 @@ $('#term-out').addEventListener('click', e=>{
 
 // 执行命令并显示输出
 async function run(cmd){
-  const out = $('#term-out');
   if(!current){ toast('请先选择一个会话'); return; }
-  out.insertAdjacentHTML('beforeend', `<span class="sys"># ${esc(cmd)}</span>\n`);
+  termSys(`<span class="sys"># ${esc(cmd)}</span>\n`);
   const s = shells.find(x=>x.id===current);
-  if(!s.connected){ out.insertAdjacentHTML('beforeend', '<span class="sys">会话未连接，无法执行。</span>\n'); return; }
+  if(!s.connected){ termSys('<span class="sys">会话未连接，无法执行。</span>\n'); return; }
   try{
     const r = await api.exec(current, cmd);
     if(r.status === 401){ showLogin(); return; }
     const j = await r.json();
-    if(!r.ok){ out.insertAdjacentHTML('beforeend', `<span class="sys">错误: ${esc(j.detail||r.status)}</span>\n`); }
-    else if(j.output){ out.insertAdjacentHTML('beforeend', esc(j.output) + '\n'); }
-  }catch(err){ out.insertAdjacentHTML('beforeend', `<span class="sys">请求失败: ${esc(err)}</span>\n`); }
-  out.scrollTop = out.scrollHeight;
+    if(!r.ok){ termSys(`<span class="sys">错误: ${esc(j.detail||r.status)}</span>\n`); }
+    else if(j.output){ termWrite(j.output + '\n'); }
+  }catch(err){ termSys(`<span class="sys">请求失败: ${esc(err)}</span>\n`); }
+  $('#term-out').scrollTop = $('#term-out').scrollHeight;
 }
 
 // 增量轮询：持续拉取新输出（用于后台进程/实时交互）
+// 交互模式下输出由 WebSocket 全量推送，必须停轮询避免争抢缓冲
 async function pollOutput(){
-  if(!current) return;
+  if(!current || interactive) return;
   try{
     const r = await api.output(current);
-    if(r.ok){ const j = await r.json(); if(j.output){
-      const out = $('#term-out');
-      out.insertAdjacentHTML('beforeend', esc(j.output) + '\n');
-      out.scrollTop = out.scrollHeight;
-    }}
+    if(r.ok){ const j = await r.json(); if(j.output) termWrite(j.output + '\n'); }
   }catch(_){}
 }
 setInterval(pollOutput, 2000);
+
+// ---------- 交互模式（xterm.js + WebSocket 双向桥） ----------
+let term = null, fitAddon = null, ws = null, interactive = false;
+
+function wsURL(id){
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const key = apiKey ? '?key=' + encodeURIComponent(apiKey) : '';
+  return `${proto}//${location.host}/shell/${id}/ws${key}`;
+}
+
+function enterInteractive(){
+  const s = shells.find(x=>x.id===current);
+  if(!s){ toast('请先选择一个会话'); return; }
+  if(!s.connected){ toast('会话未连接，等待目标反弹后重试'); return; }
+  if(interactive) return;
+  interactive = true;
+  if(!term){                       // 懒初始化 xterm（需容器可见后再 open）
+    term = new Terminal({
+      fontFamily: getComputedStyle(document.body).fontFamily,
+      fontSize: 13, cursorBlink: true, scrollback: 5000,
+      theme: { background:'#0a0c10', foreground:'#d7dbe2', cursor:'#4f8cff',
+               selectionBackground:'#4f8cff55' },
+    });
+    fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open($('#term-xterm'));
+    term.onData(d => { if(ws && ws.readyState===1) ws.send(d); });
+  }
+  $('#term-out').style.display = 'none';
+  $('#term-in').style.display = 'none';
+  $('#term-xterm').style.display = 'block';
+  $('#btn-interactive').textContent = '退出交互';
+  fitAddon.fit(); term.focus();
+  term.write(
+    '\x1b[33m── 交互模式：键盘输入直接透传到目标 ──\r\n' +
+    '目标侧无 PTY 时（bash 直连）先执行：\r\n' +
+    '  python3 -c \'import pty;pty.spawn("/bin/bash")\'\r\n' +
+    '（或删除会话后用 socat payload 重新连接，自带 PTY）\x1b[0m\r\n\r\n');
+
+  ws = new WebSocket(wsURL(current));
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = e => term.write(new Uint8Array(e.data));
+  ws.onclose = () => { if(interactive) term.write('\r\n\x1b[31m[交互通道已关闭]\x1b[0m\r\n'); };
+}
+
+function exitInteractive(){
+  if(!interactive) return;
+  interactive = false;
+  if(ws){ try{ ws.close(); }catch(_){} ws = null; }
+  $('#term-xterm').style.display = 'none';
+  $('#term-out').style.display = '';
+  $('#term-in').style.display = '';
+  $('#btn-interactive').textContent = '交互模式';
+  $('#cmd').focus();
+}
+
+$('#btn-interactive').addEventListener('click', ()=> interactive ? exitInteractive() : enterInteractive());
+window.addEventListener('resize', ()=>{ if(interactive && fitAddon) fitAddon.fit(); });
 
 $('#cmd').addEventListener('keydown', async e=>{
   if(e.key==='Enter'){ const v=$('#cmd').value; if(!v.trim()) return; $('#cmd').value=''; await run(v); }

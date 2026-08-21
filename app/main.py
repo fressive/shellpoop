@@ -18,7 +18,7 @@ import asyncio
 import secrets
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -189,6 +189,58 @@ async def drain_output(session_id: str, idle: float = 0.4):
         raise HTTPException(status_code=409, detail="shell not connected")
     output = await _collect_output(session, timeout=idle)
     return {"session_id": session_id, "output": output}
+
+
+# ---------------------------------------------------------------- 交互模式（WebSocket）
+@app.websocket("/shell/{session_id}/ws")
+async def shell_ws(websocket: WebSocket, session_id: str, key: str = ""):
+    """交互模式：浏览器 ↔ 反弹 shell 的双向字节桥。
+
+    浏览器（xterm.js）的按键原样写入目标，目标的输出原样推回，支持 TUI
+    （claude / vim / htop 等，前提是目标侧有 PTY，见 payloads 中的 socat 变体）。
+    与 REST /exec、/output 共用同一输出缓冲：前端开启交互模式后应停止轮询，
+    否则两边会争抢输出。认证通过 `?key=` 查询参数（浏览器 WebSocket 无法
+    自定义 Header，HTTP 中间件也不覆盖 WebSocket，故在此单独校验）。
+    """
+    if settings.api_key and not (key and secrets.compare_digest(key, settings.api_key)):
+        await websocket.close(code=4401)
+        return
+    session = manager.get(session_id)
+    if not session:
+        await websocket.close(code=4404)
+        return
+    await websocket.accept()
+
+    async def pump_output() -> None:
+        try:
+            while True:
+                data = await asyncio.to_thread(session.read_available, 0.5)
+                if data:
+                    await websocket.send_bytes(data)
+                elif not session.connected:
+                    await websocket.send_bytes("\r\n\x1b[33m[目标已断开连接]\x1b[0m\r\n".encode())
+                    await websocket.close()
+                    return
+        except Exception:
+            pass  # WebSocket 已关闭或发送失败：静默结束
+
+    pump = asyncio.create_task(pump_output())
+    try:
+        while True:
+            text = await websocket.receive_text()
+            try:
+                session.send(text.encode())
+            except ConnectionError:
+                await websocket.send_bytes("\r\n\x1b[31m[连接已断开，无法发送]\x1b[0m\r\n".encode())
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        pump.cancel()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- 删除
